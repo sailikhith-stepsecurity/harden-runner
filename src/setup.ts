@@ -11,6 +11,7 @@ import {
   ArtifactCacheEntry,
   cacheKey,
   cacheFile,
+  getCacheMode,
   isValidEvent,
 } from "./cache";
 import { Configuration, PolicyResponse } from "./interfaces";
@@ -19,7 +20,7 @@ import {
   fetchPolicyFromStore,
   includeGHESServerEndpoint,
   mergeConfigs,
-  namedPolicyEgressFallback,
+  mergeNamedPolicy,
   secureRegistryEnabled,
 } from "./policy-utils";
 import * as cache from "@actions/cache";
@@ -110,8 +111,15 @@ async function lookupCacheHost(): Promise<string | undefined> {
 // misleading reservation failure on every subsequent run. Returns undefined
 // when the host cannot be resolved; callers must not change the egress policy
 // in that case, the agent allows the cache endpoints implicitly and this
-// lookup is defense-in-depth only.
+// lookup is defense-in-depth only. cache-mode "none" denies all cache calls
+// and "read" denies the seed save; denied calls would only log warnings.
 async function resolveCacheHost(): Promise<string | undefined> {
+  const cacheMode = getCacheMode();
+  if (cacheMode === "none") {
+    core.info("Skipping Actions cache host lookup: cache-mode is none");
+    return undefined;
+  }
+
   core.info(`cache version: ${getCacheServiceVersion()}`);
 
   try {
@@ -121,6 +129,11 @@ async function resolveCacheHost(): Promise<string | undefined> {
     }
   } catch (e) {
     core.info(`Unable to fetch cacheURL ${e}`);
+  }
+
+  if (cacheMode === "read") {
+    core.info("Skipping cache entry seed: cache-mode is read");
+    return undefined;
   }
 
   // First run in this cache scope: seed the entry, then look up again. If a
@@ -263,11 +276,10 @@ async function resolveCacheHost(): Promise<string | undefined> {
           policyName,
           idToken
         );
-        if (namedPolicyEgressFallback(result)) {
-          core.info(`Policy ${policyName} sets no egress rules. Defaulting to audit mode.`);
-          confg.egress_policy = "audit";
-        } else {
-          confg = mergeConfigs(confg, result);
+        const named = mergeNamedPolicy(confg, result);
+        confg = named.config;
+        if (named.egressFallback) {
+          core.info(`Policy ${policyName} sets no egress mode. Defaulting to audit mode.`);
         }
         policySecureRegistry = secureRegistryEnabled(result);
         requestedPolicy = policySecureRegistry ? policyName : "";
